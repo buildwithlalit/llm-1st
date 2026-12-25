@@ -12,6 +12,8 @@ dependencies = [
     "ollama>=0.6.5",
     "playwright>=1.66.0",
     "pymongo>=4.20.3",
+    "pypdf>=7.4.2",
+    "python-multipart>=0.0.37",
     "uvicorn>=0.58.0",
 ]
 

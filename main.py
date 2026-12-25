@@ -2,6 +2,7 @@ import os
 import ollama
 import json
 import csv
+import math
 from pymongo import MongoClient
 
 # 1. Define plain Python functions as tools
@@ -44,6 +45,38 @@ def read_data_file(filename: str, max_rows: int = 10) -> str:
     except Exception as e:
         return f"Error reading file: {e}"
 
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    norm_a = math.sqrt(sum(x * x for x in a))
+    norm_b = math.sqrt(sum(y * y for y in b))
+    return dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
+
+def search_notes(query: str, top_k: int = 3, min_score: float = 0.45) -> str:
+    """Semantically search ingested local notes, markdown, and PDFs stored in rag_db.documents."""
+    try:
+        client = MongoClient("mongodb://localhost:27017/", serverSelectionTimeoutMS=2000)
+        col = client["rag_db"]["documents"]
+        docs = list(col.find({}, {"_id": 0, "source": 1, "text": 1, "embedding": 1}))
+        if not docs:
+            return "No indexed documents found in rag_db.documents."
+
+        q_vec = ollama.embed(model="nomic-embed-text", input=query).embeddings[0]
+        scored = [
+            (_cosine_similarity(q_vec, d["embedding"]), d)
+            for d in docs
+        ]
+        scored.sort(key=lambda x: x[0], reverse=True)
+
+        matches = [
+            f"[{d['source']} | score: {score:.2f}]\n{d['text']}"
+            for score, d in scored[:top_k]
+            if score >= min_score
+        ]
+        if not matches:
+            return "No relevant passages found in local notes."
+        return "\n\n---\n\n".join(matches)
+    except Exception as e:
+        return f"RAG search error: {e}"
 
 from playwright.sync_api import sync_playwright
 
@@ -78,11 +111,12 @@ def find_documents(
         return f"Query error: {e}"
 
 TOOLS = {
-    "find_documents": find_documents,
     "list_files": list_files,
     "read_text_file": read_text_file,
     "calculate": calculate,
     "read_data_file": read_data_file,
+    "find_documents": find_documents,
+    "search_notes": search_notes,
     # "fetch_page_title": fetch_page_title,
 }
 
