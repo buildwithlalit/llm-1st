@@ -2,7 +2,7 @@
 import ollama
 import os
 import shutil
-
+MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017/")
 CONV_DB = "rag_db"
 CONV_COL = "conversations"
 
@@ -30,10 +30,15 @@ os.makedirs(DOCS_DIR, exist_ok=True)
 
 app = FastAPI()
 
+ALLOWED_ORIGINS = os.getenv(
+    "ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000"
+).split(",")
+
 # Allow local frontend apps (Angular :4200, Next.js/Vite :3000/:5173)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
