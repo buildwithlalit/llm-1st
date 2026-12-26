@@ -1,7 +1,27 @@
 
-import ollama
+import json
 import os
 import shutil
+import ollama
+from google.genai import types
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi import File, HTTPException, UploadFile
+from fastapi.responses import StreamingResponse
+from main import HISTORY_FILE, TOOLS
+from pydantic import BaseModel
+from pymongo import MongoClient
+from pypdf import PdfReader
+from llm import (
+    GEMINI_MODEL,
+    LLM_PROVIDER,
+    OLLAMA_MODEL,
+    gemini_client,
+    get_embedding,
+)
+
+from datetime import datetime, timezone
+
 MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017/")
 CONV_DB = "rag_db"
 CONV_COL = "conversations"
@@ -10,20 +30,10 @@ SYSTEM_PROMPT = {
     "role": "system",
     "content": (
         "You are a concise local assistant. Use the provided tools when needed. "
-        "For structured user data in MongoDB, use find_documents or check_mongo_collection. "
+        "For structured user data in MongoDB, use find_documents. "
         "For questions about local notes, docs, or PDFs, use search_notes."
     ),
 }
-
-from datetime import datetime, timezone
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from main import HISTORY_FILE
-from main import TOOLS
-from fastapi import UploadFile, File, HTTPException
-from pymongo import MongoClient
-from pypdf import PdfReader
 
 DOCS_DIR = "docs"
 os.makedirs(DOCS_DIR, exist_ok=True)
@@ -42,6 +52,10 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _sse(event: dict) -> str:
+    return f"data: {json.dumps(event, default=str)}\n\n"
 
 class ChatRequest(BaseModel):
     message: str
@@ -62,69 +76,219 @@ def clear_history():
         os.remove(HISTORY_FILE)
     return {"status": "cleared"}
 
-import json
-from fastapi.responses import StreamingResponse
+def _stream_ollama(
+    messages: list,
+    thread_id: str,
+    thread_title: str | None,
+):
+  while True:
+    tool_calls = []
+    content_acc = ""
+
+    stream = ollama.chat(
+        model=OLLAMA_MODEL,
+        messages=messages,
+        tools=list(TOOLS.values()),
+        stream=True,
+    )
+
+    for chunk in stream:
+      msg = chunk.message
+      if msg.tool_calls:
+        tool_calls.extend(msg.tool_calls)
+      if msg.content:
+        content_acc += msg.content
+        yield _sse({"type": "token", "content": msg.content})
+
+    assistant_msg = {"role": "assistant", "content": content_acc}
+    if tool_calls:
+      assistant_msg["tool_calls"] = [
+          tc.model_dump(exclude_none=True)
+          if hasattr(tc, "model_dump")
+          else {
+              "function": {
+                  "name": tc.function.name,
+                  "arguments": tc.function.arguments,
+              }
+          }
+          for tc in tool_calls
+      ]
+    messages.append(assistant_msg)
+
+    if not tool_calls:
+      break
+
+    for tc in tool_calls:
+      fn_name = tc.function.name
+      args = tc.function.arguments
+      yield _sse({"type": "tool", "tool": fn_name, "args": args})
+      try:
+        if fn_name not in TOOLS:
+          raise KeyError(f"Unknown tool: {fn_name}")
+        result = TOOLS[fn_name](**args)
+      except Exception as e:
+        result = f"Error: {e}"
+      messages.append({
+          "role": "tool",
+          "tool_name": fn_name,
+          "content": str(result),
+      })
+
+  save_thread(thread_id, messages, title=thread_title)
+  yield _sse({"type": "done", "thread_id": thread_id})
+
+
+def _to_gemini_contents(messages: list) -> list[types.Content]:
+  """Convert MongoDB-stored OpenAI/Ollama messages into Gemini Content objects."""
+  contents = []
+  for m in messages:
+    role = m.get("role")
+    if role == "user":
+      contents.append(
+          types.Content(
+              role="user",
+              parts=[types.Part.from_text(text=m.get("content", ""))],
+          )
+      )
+    elif role == "assistant":
+      parts = []
+      if m.get("content"):
+        parts.append(types.Part.from_text(text=m["content"]))
+      for tool_call in m.get("tool_calls", []):
+        function = tool_call.get("function", {})
+        name = function.get("name")
+        if name:
+          parts.append(
+              types.Part.from_function_call(
+                  name=name,
+                  args=function.get("arguments", {}),
+              )
+          )
+      if parts:
+        contents.append(types.Content(role="model", parts=parts))
+    elif role == "tool":
+      tool_name = m.get("tool_name")
+      if tool_name:
+        part = types.Part.from_function_response(
+            name=tool_name,
+            response={"result": m.get("content", "")},
+        )
+      else:
+        part = types.Part.from_text(
+            text=f"Previous tool result: {m.get('content', '')}"
+        )
+      contents.append(types.Content(role="user", parts=[part]))
+  return contents
+
+
+def _stream_gemini(
+    messages: list,
+    thread_id: str,
+    thread_title: str | None,
+):
+  if gemini_client is None:
+    raise RuntimeError("Gemini provider is selected but no client is configured.")
+
+  contents = _to_gemini_contents(messages)
+  config = types.GenerateContentConfig(
+      system_instruction=SYSTEM_PROMPT["content"],
+      tools=list(TOOLS.values()),
+      automatic_function_calling=types.AutomaticFunctionCallingConfig(
+          disable=True
+      ),
+  )
+
+  while True:
+    tool_calls = []
+    content_acc = ""
+
+    stream = gemini_client.models.generate_content_stream(
+        model=GEMINI_MODEL,
+        contents=contents,
+        config=config,
+    )
+
+    for chunk in stream:
+      if chunk.function_calls:
+        tool_calls.extend(chunk.function_calls)
+      elif chunk.text:
+        content_acc += chunk.text
+        yield _sse({"type": "token", "content": chunk.text})
+
+    assistant_msg = {"role": "assistant", "content": content_acc}
+    if not tool_calls:
+      messages.append(assistant_msg)
+      break
+
+    # Record model's tool call request for Gemini's next turn
+    contents.append(
+        types.Content(
+            role="model",
+            parts=[
+                types.Part.from_function_call(
+                    name=fc.name,
+                    args=dict(fc.args or {}),
+                )
+                for fc in tool_calls
+            ],
+        )
+    )
+
+    assistant_msg["tool_calls"] = [
+        {"function": {"name": fc.name, "arguments": dict(fc.args or {})}}
+        for fc in tool_calls
+    ]
+    messages.append(assistant_msg)
+
+    # Execute Python tools and send results back to Gemini + MongoDB
+    response_parts = []
+    for fc in tool_calls:
+      args = dict(fc.args or {})
+      yield _sse({"type": "tool", "tool": fc.name, "args": args})
+      try:
+        result = TOOLS[fc.name](**args)
+      except Exception as e:
+        result = f"Error: {e}"
+
+      messages.append({
+          "role": "tool",
+          "tool_name": fc.name,
+          "content": str(result),
+      })
+      response_parts.append(
+          types.Part.from_function_response(
+              name=fc.name,
+              response={"result": str(result)},
+          )
+      )
+
+    contents.append(types.Content(role="user", parts=response_parts))
+
+  save_thread(thread_id, messages, title=thread_title)
+  yield _sse({"type": "done", "thread_id": thread_id})
 
 @app.post("/chat/stream")
 def chat_stream(req: ChatRequest):
     def event_generator():
         messages = load_thread(req.thread_id)
-        is_new_thread = not any(message.get("role") == "user" for message in messages)
+        is_new_thread = not any(
+            message.get("role") == "user" for message in messages
+        )
         thread_title = req.message.strip()[:80] if is_new_thread else None
         messages.append({"role": "user", "content": req.message})
 
-        while True:
-            # First check/execute tool calls, and stream text chunks in the same loop
-            stream = ollama.chat(
-                model="gemma4:12b",
-                messages=messages,
-                tools=list(TOOLS.values()),
-                stream=True,
+        if LLM_PROVIDER == "gemini":
+            yield from _stream_gemini(
+                messages,
+                req.thread_id,
+                thread_title,
             )
-
-            full_content = ""
-            tool_calls = []
-
-            for chunk in stream:
-                msg = chunk.message
-                if msg.tool_calls:
-                    tool_calls.extend(msg.tool_calls)
-                if msg.content:
-                    full_content += msg.content
-                    payload = json.dumps({"type": "token", "content": msg.content})
-                    yield f"data: {payload}\n\n"
-
-            # Save assistant turn in memory
-            assistant_msg = {"role": "assistant", "content": full_content}
-            if tool_calls:
-                assistant_msg["tool_calls"] = [
-                    tc.model_dump() if hasattr(tc, "model_dump") else tc
-                    for tc in tool_calls
-                ]
-            messages.append(assistant_msg)
-
-            # No tool calls -> done! Save history and signal completion
-            if not tool_calls:
-                save_thread(req.thread_id, messages, title=thread_title)
-                yield f"data: {json.dumps({'type': 'done', 'thread_id': req.thread_id})}\n\n"
-                break
-
-            # Execute tools and notify the UI immediately
-            for call in tool_calls:
-                fn_name = call.function.name
-                args = call.function.arguments
-                tool_event = json.dumps({"type": "tool", "tool": fn_name, "args": args})
-                yield f"data: {tool_event}\n\n"
-
-                if fn_name in TOOLS:
-                    try:
-                        result = TOOLS[fn_name](**args)
-                    except Exception as e:
-                        result = f"Error: {e}"
-                else:
-                    result = f"Error: unknown tool {fn_name}"
-
-                messages.append({"role": "tool", "content": str(result)})
+        else:
+            yield from _stream_ollama(
+                messages,
+                req.thread_id,
+                thread_title,
+            )
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
@@ -164,26 +328,24 @@ async def ingest_upload(file: UploadFile = File(...)):
     if not chunks:
         raise HTTPException(status_code=400, detail="No readable text found in file.")
 
-    client = MongoClient("mongodb://localhost:27017/", serverSelectionTimeoutMS=2000)
-    col = client["rag_db"]["documents"]
-    col.delete_many({"source": filename})
-
     docs = []
     for i, chunk in enumerate(chunks):
-        res = ollama.embed(model="nomic-embed-text", input=chunk)
         docs.append({
             "source": filename,
             "chunk_index": i,
             "text": chunk,
-            "embedding": res.embeddings[0],
+            "embedding": get_embedding(chunk),
         })
 
+    client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=2000)
+    col = client["rag_db"]["documents"]
+    col.delete_many({"source": filename})
     col.insert_many(docs)
     return {"filename": filename, "chunks_indexed": len(docs)}
 
 @app.get("/documents")
 def list_documents():
-    client = MongoClient("mongodb://localhost:27017/", serverSelectionTimeoutMS=2000)
+    client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=2000)
     col = client["rag_db"]["documents"]
     pipeline = [
         {"$group": {"_id": "$source", "chunks": {"$sum": 1}}},
@@ -195,7 +357,7 @@ def list_documents():
 @app.delete("/documents/{source}")
 def delete_document(source: str):
     safe_name = os.path.basename(source)
-    client = MongoClient("mongodb://localhost:27017/", serverSelectionTimeoutMS=2000)
+    client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=2000)
     col = client["rag_db"]["documents"]
     result = col.delete_many({"source": safe_name})
 
@@ -206,7 +368,7 @@ def delete_document(source: str):
     return {"source": safe_name, "deleted_chunks": result.deleted_count}
 
 def _get_conv_col():
-    client = MongoClient("mongodb://localhost:27017/", serverSelectionTimeoutMS=2000)
+    client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=2000)
     return client[CONV_DB][CONV_COL]
 
 

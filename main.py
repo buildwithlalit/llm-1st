@@ -4,6 +4,9 @@ import json
 import csv
 import math
 from pymongo import MongoClient
+from llm import get_embedding
+
+MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017/")
 
 # 1. Define plain Python functions as tools
 def list_files(extension: str = "") -> list[str]:
@@ -54,13 +57,13 @@ def _cosine_similarity(a: list[float], b: list[float]) -> float:
 def search_notes(query: str, top_k: int = 3, min_score: float = 0.45) -> str:
     """Semantically search ingested local notes, markdown, and PDFs stored in rag_db.documents."""
     try:
-        client = MongoClient("mongodb://localhost:27017/", serverSelectionTimeoutMS=2000)
+        client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=2000)
         col = client["rag_db"]["documents"]
         docs = list(col.find({}, {"_id": 0, "source": 1, "text": 1, "embedding": 1}))
         if not docs:
             return "No indexed documents found in rag_db.documents."
 
-        q_vec = ollama.embed(model="nomic-embed-text", input=query).embeddings[0]
+        q_vec = get_embedding(query)
         scored = [
             (_cosine_similarity(q_vec, d["embedding"]), d)
             for d in docs
@@ -102,7 +105,7 @@ def find_documents(
 ) -> str:
     """Query a MongoDB collection using a JSON filter string (e.g. '{"city": "Pune", "active": true}')."""
     try:
-        client = MongoClient("mongodb://localhost:27017/", serverSelectionTimeoutMS=2000)
+        client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=2000)
         col = client[db_name][collection_name]
         query = json.loads(filter_query)
         results = list(col.find(query, {"_id": 0}).limit(limit))
