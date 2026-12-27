@@ -47,7 +47,7 @@ ALLOWED_ORIGINS = os.getenv(
 # Allow local frontend apps (Angular :4200, Next.js/Vite :3000/:5173)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=r"https://.*\.vercel\.app|http://(localhost|127\.0\.0\.1):3000",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
