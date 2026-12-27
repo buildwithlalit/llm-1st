@@ -10,7 +10,7 @@ if LLM_PROVIDER not in {"ollama", "gemini"}:
 
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "gemma4:12b")
 OLLAMA_EMBED_MODEL = os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_EMBED_MODEL = os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-001")
 
 gemini_client = (

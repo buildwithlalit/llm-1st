@@ -1,5 +1,6 @@
 
 import json
+import logging
 import os
 import shutil
 import ollama
@@ -21,6 +22,8 @@ from llm import (
 )
 
 from datetime import datetime, timezone
+
+logger = logging.getLogger("uvicorn.error")
 
 MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017/")
 CONV_DB = "rag_db"
@@ -141,6 +144,7 @@ def _stream_ollama(
 def _to_gemini_contents(messages: list) -> list[types.Content]:
   """Convert MongoDB-stored OpenAI/Ollama messages into Gemini Content objects."""
   contents = []
+  legacy_tool_calls: dict[str, list[bool]] = {}
   for m in messages:
     role = m.get("role")
     if role == "user":
@@ -158,21 +162,49 @@ def _to_gemini_contents(messages: list) -> list[types.Content]:
         function = tool_call.get("function", {})
         name = function.get("name")
         if name:
-          parts.append(
-              types.Part.from_function_call(
-                  name=name,
-                  args=function.get("arguments", {}),
-              )
+          arguments = function.get("arguments", {})
+          thought_signature = tool_call.get("thought_signature")
+          legacy_tool_calls.setdefault(name, []).append(
+              thought_signature is None
           )
+          if thought_signature is None:
+            parts.append(
+                types.Part.from_text(
+                    text=(
+                        f"Previous tool call {name} with arguments "
+                        f"{json.dumps(arguments, default=str)}"
+                    )
+                )
+            )
+          else:
+            parts.append(
+                types.Part(
+                    function_call=types.FunctionCall(
+                        name=name,
+                        args=arguments,
+                    ),
+                    thought_signature=thought_signature,
+                )
+            )
       if parts:
         contents.append(types.Content(role="model", parts=parts))
     elif role == "tool":
       tool_name = m.get("tool_name")
       if tool_name:
-        part = types.Part.from_function_response(
-            name=tool_name,
-            response={"result": m.get("content", "")},
-        )
+        pending_calls = legacy_tool_calls.get(tool_name, [])
+        is_legacy_call = pending_calls.pop(0) if pending_calls else False
+        if is_legacy_call:
+          part = types.Part.from_text(
+              text=(
+                  f"Previous tool result from {tool_name}: "
+                  f"{m.get('content', '')}"
+              )
+          )
+        else:
+          part = types.Part.from_function_response(
+              name=tool_name,
+              response={"result": m.get("content", "")},
+          )
       else:
         part = types.Part.from_text(
             text=f"Previous tool result: {m.get('content', '')}"
@@ -199,7 +231,7 @@ def _stream_gemini(
   )
 
   while True:
-    tool_calls = []
+    tool_call_parts: list[types.Part] = []
     content_acc = ""
 
     stream = gemini_client.models.generate_content_stream(
@@ -209,12 +241,22 @@ def _stream_gemini(
     )
 
     for chunk in stream:
-      if chunk.function_calls:
-        tool_calls.extend(chunk.function_calls)
-      elif chunk.text:
+      chunk_has_tool_call = False
+      for candidate in chunk.candidates or []:
+        if candidate.content and candidate.content.parts:
+          for part in candidate.content.parts:
+            if part.function_call is not None:
+              tool_call_parts.append(part)
+              chunk_has_tool_call = True
+      if not chunk_has_tool_call and chunk.text:
         content_acc += chunk.text
         yield _sse({"type": "token", "content": chunk.text})
 
+    tool_calls = [
+        part.function_call
+        for part in tool_call_parts
+        if part.function_call is not None
+    ]
     assistant_msg = {"role": "assistant", "content": content_acc}
     if not tool_calls:
       messages.append(assistant_msg)
@@ -222,22 +264,23 @@ def _stream_gemini(
 
     # Record model's tool call request for Gemini's next turn
     contents.append(
-        types.Content(
-            role="model",
-            parts=[
-                types.Part.from_function_call(
-                    name=fc.name,
-                    args=dict(fc.args or {}),
-                )
-                for fc in tool_calls
-            ],
-        )
+        types.Content(role="model", parts=tool_call_parts)
     )
 
-    assistant_msg["tool_calls"] = [
-        {"function": {"name": fc.name, "arguments": dict(fc.args or {})}}
-        for fc in tool_calls
-    ]
+    assistant_msg["tool_calls"] = []
+    for part in tool_call_parts:
+      function_call = part.function_call
+      if function_call is None:
+        continue
+      tool_call = {
+          "function": {
+              "name": function_call.name,
+              "arguments": dict(function_call.args or {}),
+          }
+      }
+      if part.thought_signature is not None:
+        tool_call["thought_signature"] = part.thought_signature
+      assistant_msg["tool_calls"].append(tool_call)
     messages.append(assistant_msg)
 
     # Execute Python tools and send results back to Gemini + MongoDB
@@ -269,6 +312,15 @@ def _stream_gemini(
 
 @app.post("/chat/stream")
 def chat_stream(req: ChatRequest):
+    provider_module = "google.genai" if LLM_PROVIDER == "gemini" else "ollama"
+    model = GEMINI_MODEL if LLM_PROVIDER == "gemini" else OLLAMA_MODEL
+    logger.info(
+        "Chat request using provider=%s module=%s model=%s",
+        LLM_PROVIDER,
+        provider_module,
+        model,
+    )
+
     def event_generator():
         messages = load_thread(req.thread_id)
         is_new_thread = not any(
