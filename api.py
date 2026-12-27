@@ -43,6 +43,11 @@ os.makedirs(DOCS_DIR, exist_ok=True)
 
 app = FastAPI()
 
+@app.get("/runtime")
+def get_runtime():
+    model = GEMINI_MODEL if LLM_PROVIDER == "gemini" else OLLAMA_MODEL
+    return {"provider": LLM_PROVIDER, "model": model}
+
 ALLOWED_ORIGINS = os.getenv(
     "ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000"
 ).split(",")
